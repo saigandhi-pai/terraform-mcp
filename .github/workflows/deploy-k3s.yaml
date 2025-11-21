@@ -1,0 +1,142 @@
+name: Build and Deploy Terraform MCP to K3s
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: terraform-mcp
+  IMAGE_TAG: latest
+  K3S_KUBE_CONFIG: ${{ secrets.K3S_KUBE_CONFIG }}
+  BUILD_PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  build-and-deploy:
+    runs-on: arc-runner-buildx
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up QEMU (multi-arch)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Resolve build platforms
+        run: |
+          PLAT="${{ secrets.BUILD_PLATFORMS }}"
+          [ -z "$PLAT" ] && PLAT="${{ env.BUILD_PLATFORMS }}"
+          echo "Using platforms: $PLAT"
+          echo "PLATFORMS=$PLAT" >> $GITHUB_ENV
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push image
+        run: |
+          set -euo pipefail
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_REF="ghcr.io/${OWNER_LC}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
+          echo "Building image: $IMAGE_REF for $PLATFORMS"
+          docker buildx build \
+            --platform "$PLATFORMS" \
+            -t "$IMAGE_REF" \
+            --push \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            --provenance=false \
+            .
+          echo "image_ref=$IMAGE_REF" >> $GITHUB_OUTPUT
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Write K3s kubeconfig from secret
+        if: ${{ env.K3S_KUBE_CONFIG != '' }}
+        run: |
+          echo "${{ env.K3S_KUBE_CONFIG }}" | base64 -d > kubeconfig 2>/dev/null || echo "${{ env.K3S_KUBE_CONFIG }}" > kubeconfig
+          echo "KUBECONFIG=$PWD/kubeconfig" >> $GITHUB_ENV
+          kubectl config get-contexts || true
+
+      - name: Create namespace (if needed)
+        run: |
+          kubectl get ns terraform-mcp || kubectl create ns terraform-mcp
+
+      - name: Create/update image pull secret for GHCR
+        run: |
+          kubectl -n terraform-mcp delete secret regcred || true
+          kubectl -n terraform-mcp create secret docker-registry regcred \
+            --docker-server=ghcr.io \
+            --docker-username="${{ github.actor }}" \
+            --docker-password="${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}"
+
+      - name: Create/Update Terraform credentials secret
+        run: |
+          # Create secret only if TFE_TOKEN is provided
+          TFE_TOKEN="${{ secrets.TFE_TOKEN }}"
+          TFE_ADDRESS="${{ secrets.TFE_ADDRESS }}"
+
+          # Default TFE address if not provided
+          if [ -z "$TFE_ADDRESS" ]; then
+            TFE_ADDRESS="https://app.terraform.io"
+          fi
+
+          # Only create secret if token exists
+          if [ -n "$TFE_TOKEN" ]; then
+            kubectl -n terraform-mcp create secret generic terraform-mcp-credentials \
+              --from-literal=TFE_TOKEN="$TFE_TOKEN" \
+              --from-literal=TFE_ADDRESS="$TFE_ADDRESS" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          else
+            echo "TFE_TOKEN not set, skipping credentials secret creation"
+            # Create an empty secret so the deployment doesn't fail
+            kubectl -n terraform-mcp create secret generic terraform-mcp-credentials \
+              --from-literal=TFE_TOKEN="" \
+              --from-literal=TFE_ADDRESS="$TFE_ADDRESS" \
+              --dry-run=client -o yaml | kubectl apply -f -
+          fi
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Deploy with Helm
+        run: |
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          helm upgrade --install terraform-mcp ./helm/terraform-mcp -n terraform-mcp \
+            --set image.registry=ghcr.io \
+            --set image.repository="${OWNER_LC}/${{ env.IMAGE_NAME }}" \
+            --set image.tag="${{ env.IMAGE_TAG }}" \
+            --set image.pullPolicy=Always \
+            --set terraform.existingSecretName=terraform-mcp-credentials \
+            --set service.type=ClusterIP \
+            --set ingress.enabled=true \
+            --set ingress.className=nginx \
+            --set ingress.hosts[0].host=terraform-mcp.proptimiseai.com \
+            --set ingress.hosts[0].paths[0].path=/ \
+            --set ingress.hosts[0].paths[0].pathType=Prefix \
+            --set ingress.tls[0].secretName=proptimiseai-wildcard-tls \
+            --set ingress.tls[0].hosts[0]=terraform-mcp.proptimiseai.com \
+            --set-string imagePullSecrets[0].name=regcred
+
+      - name: Restart rollout to pick latest image
+        run: |
+          kubectl -n terraform-mcp rollout restart deploy/terraform-mcp
+          kubectl -n terraform-mcp rollout status deploy/terraform-mcp --timeout=300s
+
+      - name: Get deployment status
+        run: |
+          echo "=== Deployment Status ==="
+          kubectl -n terraform-mcp get pods
+          echo ""
+          echo "=== Service ==="
+          kubectl -n terraform-mcp get svc
+          echo ""
+          echo "=== Ingress ==="
+          kubectl -n terraform-mcp get ingress

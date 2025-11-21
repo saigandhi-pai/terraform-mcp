@@ -1,0 +1,88 @@
+replicaCount: 1
+
+image:
+  registry: ghcr.io
+  repository: "devopsascent/terraform-mcp"
+  tag: "latest"
+  pullPolicy: Always
+
+imagePullSecrets: []
+  # - name: regcred
+
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  containerPort: 8080
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-origin: "https://pichat.proptimiseai.com,https://pichat-api.proptimiseai.com"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, POST, OPTIONS"
+    nginx.ingress.kubernetes.io/cors-allow-headers: "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"
+    nginx.ingress.kubernetes.io/cors-allow-credentials: "true"
+  hosts:
+    - host: terraform-mcp.proptimiseai.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: proptimiseai-wildcard-tls
+      hosts:
+        - terraform-mcp.proptimiseai.com
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  initialDelaySeconds: 10
+  periodSeconds: 30
+  timeoutSeconds: 5
+
+readinessProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+
+# Terraform MCP configuration
+terraform:
+  # Reference an existing Secret containing TFE_TOKEN, TFE_ADDRESS
+  existingSecretName: "terraform-mcp-credentials"
+
+# Environment variables for MCP server
+env:
+  TRANSPORT_MODE: "streamable-http"
+  TRANSPORT_HOST: "0.0.0.0"
+  TRANSPORT_PORT: "8080"
+  MCP_ENDPOINT: "/mcp"
+  MCP_SESSION_MODE: "stateful"
+  MCP_CORS_MODE: "strict"
+  MCP_ALLOWED_ORIGINS: "https://pichat.proptimiseai.com,https://pichat-api.proptimiseai.com"
+  # TFE_ADDRESS: "https://app.terraform.io"  # Set via secret
+
+# Node selector for pod assignment
+nodeSelector: {}
+
+# Tolerations for pod assignment
+tolerations: []
+
+# Affinity for pod assignment
+affinity: {}
